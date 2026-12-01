@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ use crate::models::{
 };
 
 const MAX_KEYS: usize = 999;
+const MAX_DELETE_BATCH: usize = 1000;
 pub(crate) const CANCELED: &str = "CANCELED";
 const URI_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -459,6 +461,48 @@ impl OssClient {
         Ok(entries)
     }
 
+    async fn list_key_page_for_delete(
+        &self,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        token: &CancellationToken,
+    ) -> Result<(Vec<String>, Option<String>), String> {
+        let mut query = vec![
+            ("list-type".to_string(), "2".to_string()),
+            ("max-keys".to_string(), MAX_KEYS.to_string()),
+            ("prefix".to_string(), prefix.to_string()),
+        ];
+        if let Some(value) = continuation_token {
+            query.push(("continuation-token".to_string(), value.to_string()));
+        }
+        let response = self
+            .send(
+                Method::GET,
+                &self.bucket.endpoint,
+                "",
+                &query,
+                RequestBody::Empty,
+                token,
+                Some(""),
+            )
+            .await
+            .map_err(|(error, _)| error.to_string())?;
+        let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+        let page: ListBucketResult =
+            from_str(&String::from_utf8_lossy(&bytes)).map_err(|error| error.to_string())?;
+        let keys = page
+            .contents
+            .into_iter()
+            .filter_map(|item| (!item.key.is_empty()).then_some(item.key))
+            .collect();
+        let next = if page.is_truncated {
+            page.next_continuation_token
+        } else {
+            None
+        };
+        Ok((keys, next))
+    }
+
     pub async fn create_folder(&self, key: &str, token: &CancellationToken) -> Result<(), String> {
         let folder_key = if key.ends_with('/') {
             key.to_string()
@@ -665,6 +709,64 @@ impl OssClient {
             .await
             .map_err(|(error, _)| error.to_string())?;
         drop(response);
+        Ok(())
+    }
+
+    pub async fn delete_keys_batch(
+        &self,
+        keys: &[String],
+        token: &CancellationToken,
+    ) -> Result<(), String> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.len() == 1 {
+            return self.delete_key(&keys[0], token).await;
+        }
+        let body = build_delete_batch_xml(keys);
+        let content_md5 = BASE64.encode(md5_digest(&body));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-md5",
+            HeaderValue::from_str(&content_md5).map_err(|error| error.to_string())?,
+        );
+        let query = vec![("delete".to_string(), String::new())];
+        let response = self
+            .send_with_headers(
+                Method::POST,
+                &self.bucket.endpoint,
+                "",
+                &query,
+                RequestBody::Bytes(body),
+                token,
+                Some("application/xml"),
+                headers,
+            )
+            .await
+            .map_err(|(error, _)| error.to_string())?;
+        let text = response.text().await.unwrap_or_default();
+        if !text.trim().is_empty() {
+            if let Ok(parsed) = from_str::<BatchDeleteResultXml>(&text) {
+                if let Some(first) = parsed.errors.first() {
+                    let code = if first.code.is_empty() {
+                        "DELETE_FAILED"
+                    } else {
+                        &first.code
+                    };
+                    let message = if first.message.is_empty() {
+                        "部分对象删除失败"
+                    } else {
+                        &first.message
+                    };
+                    return Err(format!(
+                        "批量删除失败（{} 个对象未删除，{}：{}）",
+                        parsed.errors.len(),
+                        code,
+                        message
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1004,45 +1106,180 @@ impl OssClient {
         token: CancellationToken,
         on_progress: impl Fn(usize, usize, String) + Send + Sync,
     ) -> Result<DeleteResult, String> {
-        let total = entries.len();
-        let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut tasks = Vec::new();
+        let mut file_keys = Vec::new();
+        let mut folders = Vec::new();
         for entry in entries {
-            let client = self.clone();
-            let token = token.clone();
-            let completed = completed.clone();
-            let deleted = deleted.clone();
-            let on_progress = &on_progress;
-            tasks.push(async move {
-                if entry.is_folder {
-                    let objects = client.list_all_keys(&entry.key, &token).await?;
-                    for item in objects {
+            if entry.is_folder {
+                let prefix = if entry.key.is_empty() || entry.key.ends_with('/') {
+                    entry.key
+                } else {
+                    format!("{}/", entry.key)
+                };
+                folders.push((prefix, entry.name));
+            } else if !entry.key.is_empty() {
+                file_keys.push(entry.key);
+            }
+        }
+
+        let concurrency = self.settings.upload_concurrency.clamp(2, 8);
+        let work_token = token.child_token();
+        let discovered = Arc::new(AtomicUsize::new(file_keys.len()));
+        let deleted = Arc::new(AtomicUsize::new(0));
+        let listing_done = Arc::new(AtomicBool::new(folders.is_empty()));
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<String>>(concurrency * 2);
+
+        let producer_client = self.clone();
+        let producer_token = work_token.clone();
+        let producer_discovered = Arc::clone(&discovered);
+        let producer_deleted = Arc::clone(&deleted);
+        let producer_listing_done = Arc::clone(&listing_done);
+        let on_progress_ref = &on_progress;
+
+        let producer = async move {
+            for chunk in file_keys.chunks(MAX_DELETE_BATCH) {
+                if producer_token.is_cancelled() {
+                    return Err(CANCELED.to_string());
+                }
+                let batch = chunk.to_vec();
+                tokio::select! {
+                    _ = producer_token.cancelled() => return Err(CANCELED.to_string()),
+                    sent = tx.send(batch) => {
+                        if sent.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            for (prefix, folder_name) in folders {
+                if producer_token.is_cancelled() {
+                    return Err(CANCELED.to_string());
+                }
+                let done = producer_deleted.load(Ordering::SeqCst);
+                let found = producer_discovered.load(Ordering::SeqCst);
+                let progress_total = if found > 0 { found.max(done + 1) } else { 0 };
+                on_progress_ref(done, progress_total, format!("正在扫描 {folder_name}…"));
+
+                let mut continuation: Option<String> = None;
+                loop {
+                    if producer_token.is_cancelled() {
+                        return Err(CANCELED.to_string());
+                    }
+                    let (keys, next) = match producer_client
+                        .list_key_page_for_delete(&prefix, continuation.as_deref(), &producer_token)
+                        .await
+                    {
+                        Ok(page) => page,
+                        Err(error) => {
+                            producer_token.cancel();
+                            return Err(error);
+                        }
+                    };
+                    if !keys.is_empty() {
+                        let total_found = producer_discovered
+                            .fetch_add(keys.len(), Ordering::SeqCst)
+                            + keys.len();
+                        let done = producer_deleted.load(Ordering::SeqCst);
+                        on_progress_ref(
+                            done,
+                            total_found.max(done + 1),
+                            format!("已删除 {done} 个对象（扫描中…）"),
+                        );
+                        for chunk in keys.chunks(MAX_DELETE_BATCH) {
+                            let batch = chunk.to_vec();
+                            tokio::select! {
+                                _ = producer_token.cancelled() => return Err(CANCELED.to_string()),
+                                sent = tx.send(batch) => {
+                                    if sent.is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if next.is_none() {
+                        break;
+                    }
+                    continuation = next;
+                }
+            }
+
+            producer_listing_done.store(true, Ordering::SeqCst);
+            drop(tx);
+            Ok::<(), String>(())
+        };
+
+        let consumer_client = self.clone();
+        let consumer_token = work_token.clone();
+        let consumer_discovered = Arc::clone(&discovered);
+        let consumer_deleted = Arc::clone(&deleted);
+        let consumer_listing_done = Arc::clone(&listing_done);
+
+        let consumer = async move {
+            let batch_stream = stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|batch| (batch, rx))
+            });
+            let mut results = batch_stream
+                .map(|batch| {
+                    let client = consumer_client.clone();
+                    let token = consumer_token.clone();
+                    let discovered = Arc::clone(&consumer_discovered);
+                    let deleted = Arc::clone(&consumer_deleted);
+                    let listing_done = Arc::clone(&consumer_listing_done);
+                    async move {
                         if token.is_cancelled() {
                             return Err(CANCELED.to_string());
                         }
-                        client.delete_key(&item.key, &token).await?;
-                        deleted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let count = batch.len();
+                        if let Err(error) = client.delete_keys_batch(&batch, &token).await {
+                            token.cancel();
+                            return Err(error);
+                        }
+                        let done = deleted.fetch_add(count, Ordering::SeqCst) + count;
+                        let found = discovered.load(Ordering::SeqCst);
+                        let finished_listing = listing_done.load(Ordering::SeqCst);
+                        let progress_total = if finished_listing {
+                            found.max(done)
+                        } else {
+                            found.max(done + 1)
+                        };
+                        let detail = if finished_listing {
+                            format!("已删除 {done} 个对象")
+                        } else {
+                            format!("已删除 {done} 个对象（扫描中…）")
+                        };
+                        on_progress_ref(done, progress_total, detail);
+                        Ok::<(), String>(())
                     }
-                } else {
-                    client.delete_key(&entry.key, &token).await?;
-                    deleted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                let current = completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                on_progress(current, total, entry.name);
-                Ok::<(), String>(())
-            });
+                })
+                .buffer_unordered(concurrency)
+                .collect::<Vec<_>>()
+                .await;
+            if let Some(Err(error)) = results.drain(..).find(|result| result.is_err()) {
+                return Err(error);
+            }
+            Ok::<(), String>(())
+        };
+
+        let (producer_result, consumer_result) = tokio::join!(producer, consumer);
+        if token.is_cancelled() {
+            return Err(CANCELED.to_string());
         }
-        let mut results = stream::iter(tasks)
-            .buffer_unordered(2)
-            .collect::<Vec<_>>()
-            .await;
-        if let Some(Err(error)) = results.drain(..).find(|result| result.is_err()) {
-            return Err(error);
+        match (producer_result, consumer_result) {
+            (Err(error), _) if error != CANCELED => return Err(error),
+            (_, Err(error)) if error != CANCELED => return Err(error),
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+            (Ok(()), Ok(())) => {}
         }
-        Ok(DeleteResult {
-            object_count: deleted.load(std::sync::atomic::Ordering::SeqCst),
-        })
+        let object_count = deleted.load(Ordering::SeqCst);
+        if object_count > 0 {
+            on_progress(
+                object_count,
+                object_count,
+                format!("已删除 {object_count} 个对象"),
+            );
+        }
+        Ok(DeleteResult { object_count })
     }
 
     async fn send(
@@ -1163,10 +1400,14 @@ impl OssClient {
 
         let canonical_headers = self.canonical_headers(&headers);
         let resource = self.canonical_resource(key, &canonical_query);
+        let content_md5 = headers
+            .get("content-md5")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
         let string_to_sign = format!(
             "{}\n{}\n{}\n{}\n{}{}",
             method.as_str(),
-            "",
+            content_md5,
             content_type,
             date,
             canonical_headers,
@@ -1645,6 +1886,111 @@ struct CommonPrefix {
     prefix: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct BatchDeleteResultXml {
+    #[serde(rename = "Error", default)]
+    errors: Vec<BatchDeleteErrorXml>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BatchDeleteErrorXml {
+    #[serde(rename = "Code", default)]
+    code: String,
+    #[serde(rename = "Message", default)]
+    message: String,
+}
+
+fn build_delete_batch_xml(keys: &[String]) -> Vec<u8> {
+    let mut xml =
+        String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete><Quiet>true</Quiet>");
+    for key in keys {
+        xml.push_str("<Object><Key>");
+        for ch in key.chars() {
+            match ch {
+                '&' => xml.push_str("&amp;"),
+                '<' => xml.push_str("&lt;"),
+                '>' => xml.push_str("&gt;"),
+                '"' => xml.push_str("&quot;"),
+                '\'' => xml.push_str("&apos;"),
+                _ => xml.push(ch),
+            }
+        }
+        xml.push_str("</Key></Object>");
+    }
+    xml.push_str("</Delete>");
+    xml.into_bytes()
+}
+
+fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const SHIFTS: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const CONSTANTS: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut data = Vec::with_capacity(input.len() + 72);
+    data.extend_from_slice(input);
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    for chunk in data.chunks_exact(64) {
+        let mut words = [0u32; 16];
+        for (index, word) in words.iter_mut().enumerate() {
+            let offset = index * 4;
+            *word = u32::from_le_bytes([
+                chunk[offset],
+                chunk[offset + 1],
+                chunk[offset + 2],
+                chunk[offset + 3],
+            ]);
+        }
+        let [mut a, mut b, mut c, mut d] = state;
+        for round in 0..64 {
+            let (f, word_index) = match round {
+                0..=15 => ((b & c) | (!b & d), round),
+                16..=31 => ((d & b) | (!d & c), (5 * round + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * round + 5) % 16),
+                _ => (c ^ (b | !d), (7 * round) % 16),
+            };
+            let next = a
+                .wrapping_add(f)
+                .wrapping_add(CONSTANTS[round])
+                .wrapping_add(words[word_index]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(next.rotate_left(SHIFTS[round]));
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    let mut output = [0u8; 16];
+    for (index, word) in state.iter().enumerate() {
+        output[index * 4..(index + 1) * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1897,5 +2243,194 @@ mod tests {
         assert!(!message.contains("continuation-token"));
         assert!(!message.contains("http://"));
         assert!(!message.contains("https://"));
+    }
+
+    #[test]
+    fn md5_digest_matches_rfc1321_vectors() {
+        let hex = |bytes: [u8; 16]| -> String {
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        assert_eq!(hex(md5_digest(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(md5_digest(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex(md5_digest(b"message digest")),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+        assert_eq!(
+            hex(md5_digest(
+                b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"
+            )),
+            "57edf4a22be3c955ac49da2e2107b67a"
+        );
+    }
+
+    #[test]
+    fn build_delete_batch_xml_escapes_special_characters() {
+        let keys = vec!["dir/a&b<c>\"'d.txt".to_string()];
+        let xml = String::from_utf8(build_delete_batch_xml(&keys)).unwrap();
+        assert!(xml.contains("<Quiet>true</Quiet>"));
+        assert!(xml.contains("<Object><Key>dir/a&amp;b&lt;c&gt;&quot;&apos;d.txt</Key></Object>"));
+    }
+
+    #[tokio::test]
+    async fn delete_entries_uses_batch_delete_and_streams_folder_pages() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let recorded_batches = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_batches = Arc::clone(&recorded_batches);
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut content_length = 0usize;
+                let mut content_md5 = String::new();
+                let mut date = String::new();
+                let mut authorization = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap();
+                    } else if let Some(value) = lower.strip_prefix("content-md5:") {
+                        let original_value = line.split_once(':').unwrap().1;
+                        content_md5 = original_value.trim().to_string();
+                        let _ = value;
+                    } else if lower.starts_with("date:") {
+                        date = line.split_once(':').unwrap().1.trim().to_string();
+                    } else if lower.starts_with("authorization:") {
+                        authorization = line.split_once(':').unwrap().1.trim().to_string();
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+
+                if request_line.starts_with("GET ") {
+                    let xml = if request_line.contains("continuation-token=page2") {
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>dir/c.txt</Key><Size>10</Size><StorageClass>Standard</StorageClass></Contents>
+  <Contents><Key>dir/d&amp;e.txt</Key><Size>20</Size><StorageClass>Standard</StorageClass></Contents>
+</ListBucketResult>"#
+                    } else {
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>page2</NextContinuationToken>
+  <Contents><Key>dir/</Key><Size>0</Size><StorageClass>Standard</StorageClass></Contents>
+  <Contents><Key>dir/a.txt</Key><Size>10</Size><StorageClass>Standard</StorageClass></Contents>
+  <Contents><Key>dir/b.txt</Key><Size>20</Size><StorageClass>Standard</StorageClass></Contents>
+</ListBucketResult>"#
+                    };
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    )
+                    .unwrap();
+                } else if request_line.starts_with("POST /?delete ") {
+                    let expected_md5 = BASE64.encode(md5_digest(&body));
+                    assert_eq!(content_md5, expected_md5);
+                    let string_to_sign =
+                        format!("POST\n{expected_md5}\napplication/xml\n{date}\n/demo/?delete");
+                    let mut mac = Hmac::<Sha1>::new_from_slice(b"test-secret").unwrap();
+                    mac.update(string_to_sign.as_bytes());
+                    let expected_auth =
+                        format!("OSS test-id:{}", BASE64.encode(mac.finalize().into_bytes()));
+                    assert_eq!(authorization, expected_auth);
+                    server_batches
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8(body).unwrap());
+                    let reply = "<DeleteResult></DeleteResult>";
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.len(),
+                        reply
+                    )
+                    .unwrap();
+                } else {
+                    panic!("unexpected request: {request_line}");
+                }
+            }
+        });
+
+        let client = OssClient {
+            bucket: BucketProfile {
+                name: "demo".into(),
+                endpoint,
+                endpoint_mode: "Cname".into(),
+                use_https: false,
+                ..Default::default()
+            },
+            credential: StoredCredential {
+                access_key_id: "test-id".into(),
+                access_key_secret: "test-secret".into(),
+            },
+            settings: OssSettings {
+                retry_count: 0,
+                ..Default::default()
+            },
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+        };
+
+        let progress = Arc::new(Mutex::new(Vec::<(usize, usize, String)>::new()));
+        let captured = Arc::clone(&progress);
+        let result = client
+            .delete_entries(
+                vec![ObjectEntry {
+                    name: "dir".into(),
+                    is_folder: true,
+                    size: String::new(),
+                    storage_class: String::new(),
+                    last_modified: None,
+                    key: "dir/".into(),
+                    size_bytes: 0,
+                }],
+                CancellationToken::new(),
+                move |current, total, detail| {
+                    captured.lock().unwrap().push((current, total, detail));
+                },
+            )
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(result.object_count, 5);
+        let batches = recorded_batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        let combined = batches.join("\n");
+        assert!(combined.contains("<Key>dir/</Key>"));
+        assert!(combined.contains("<Key>dir/a.txt</Key>"));
+        assert!(combined.contains("<Key>dir/b.txt</Key>"));
+        assert!(combined.contains("<Key>dir/c.txt</Key>"));
+        assert!(combined.contains("<Key>dir/d&amp;e.txt</Key>"));
+
+        let updates = progress.lock().unwrap();
+        assert!(updates
+            .iter()
+            .any(|(_, _, detail)| detail.contains("正在扫描")));
+        assert_eq!(updates.last().map(|(c, t, _)| (*c, *t)), Some((5, 5)));
     }
 }
