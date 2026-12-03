@@ -11,10 +11,10 @@ use futures_util::stream::{self, StreamExt};
 use hmac::{Hmac, Mac};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use quick_xml::de::from_str;
-use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, DATE, HOST};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use reqwest::{Method, Response, StatusCode};
 use serde::Deserialize;
-use sha1::Sha1;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
@@ -34,61 +34,8 @@ const URI_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'.')
     .remove(b'~');
-const SIGNED_SUBRESOURCES: &[&str] = &[
-    "acl",
-    "append",
-    "bucketInfo",
-    "callback",
-    "callback-var",
-    "cname",
-    "comp",
-    "continuation-token",
-    "cors",
-    "delete",
-    "endTime",
-    "img",
-    "lifecycle",
-    "live",
-    "location",
-    "logging",
-    "objectMeta",
-    "partNumber",
-    "position",
-    "qos",
-    "referer",
-    "region",
-    "replication",
-    "replicationLocation",
-    "replicationProgress",
-    "restore",
-    "security-token",
-    "startTime",
-    "status",
-    "style",
-    "styleName",
-    "symlink",
-    "tagging",
-    "transferAcceleration",
-    "uploadId",
-    "uploads",
-    "versionId",
-    "vod",
-    "website",
-    "withHashContext",
-    "worm",
-    "wormExtend",
-    "wormId",
-    "x-oss-ac-forward-allow",
-    "x-oss-ac-source-ip",
-    "x-oss-ac-subnet-mask",
-    "x-oss-ac-vpc-id",
-    "x-oss-enable-md5",
-    "x-oss-enable-sha1",
-    "x-oss-enable-sha256",
-    "x-oss-hash-ctx",
-    "x-oss-md5-ctx",
-    "x-oss-process",
-];
+const SIGNATURE_VERSION: &str = "OSS4-HMAC-SHA256";
+const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
 #[derive(Clone)]
 pub struct OssClient {
@@ -1380,10 +1327,18 @@ impl OssClient {
         content_type: Option<&str>,
         extra_headers: &HeaderMap,
     ) -> Result<Response, OssFailure> {
-        let (url, host, canonical_query) = self
+        let (url, host) = self
             .build_url(endpoint, key, query)
             .map_err(transport_failure)?;
-        let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let endpoint = normalize_endpoint(endpoint).to_ascii_lowercase();
+        let region =
+            signing_region(&endpoint, &self.bucket.region_code).ok_or_else(|| OssFailure {
+                status: 0,
+                code: "OSS_REGION_REQUIRED".into(),
+                message: "请在资源桶设置中选择实际地域，以使用 OSS V4 签名。".into(),
+                endpoint: None,
+            })?;
+        let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let content_type = content_type.unwrap_or("");
         let mut headers = extra_headers.clone();
         if self.bucket.request_payer {
@@ -1395,33 +1350,28 @@ impl OssClient {
                 HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("")),
             );
         }
-        headers.insert(DATE, HeaderValue::from_str(&date).unwrap());
-        headers.insert(HOST, HeaderValue::from_str(&host).unwrap());
-
-        let canonical_headers = self.canonical_headers(&headers);
-        let resource = self.canonical_resource(key, &canonical_query);
-        let content_md5 = headers
-            .get("content-md5")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        let string_to_sign = format!(
-            "{}\n{}\n{}\n{}\n{}{}",
-            method.as_str(),
-            content_md5,
-            content_type,
-            date,
-            canonical_headers,
-            resource
-        );
-        let mut mac = Hmac::<Sha1>::new_from_slice(self.credential.access_key_secret.as_bytes())
-            .expect("HMAC accepts any key length");
-        mac.update(string_to_sign.as_bytes());
-        let signature = BASE64.encode(mac.finalize().into_bytes());
-        let authorization = format!("OSS {}:{}", self.credential.access_key_id, signature);
         headers.insert(
-            "authorization",
-            HeaderValue::from_str(&authorization).unwrap(),
+            HOST,
+            HeaderValue::from_str(&host).map_err(transport_failure)?,
         );
+        headers.insert("x-oss-date", HeaderValue::from_str(&timestamp).unwrap());
+        headers.insert(
+            "x-oss-content-sha256",
+            HeaderValue::from_static(UNSIGNED_PAYLOAD),
+        );
+
+        let canonical_uri = format!("/{}{}", self.bucket.name, url.path());
+        let canonical_request = canonical_request(
+            &method,
+            &canonical_uri,
+            url.query().unwrap_or_default(),
+            &headers,
+        );
+        let authorization =
+            authorization_v4(&self.credential, region, &timestamp, &canonical_request);
+        let mut authorization = HeaderValue::from_str(&authorization).map_err(transport_failure)?;
+        authorization.set_sensitive(true);
+        headers.insert("authorization", authorization);
 
         let mut request = self.http.request(method, url).headers(headers);
         if let Some(length) = body.len() {
@@ -1463,7 +1413,7 @@ impl OssClient {
         endpoint: &str,
         key: &str,
         query: &[(String, String)],
-    ) -> Result<(String, String, String), String> {
+    ) -> Result<(reqwest::Url, String), String> {
         let endpoint = normalize_endpoint(endpoint);
         let host = self.host_for(&endpoint);
         let scheme = if self.bucket.use_https {
@@ -1476,23 +1426,6 @@ impl OssClient {
         } else {
             format!("/{}", uri_encode(key.trim_start_matches('/'), false))
         };
-        let mut canonical_pairs: Vec<(String, String)> = query
-            .iter()
-            .filter(|(name, _)| is_signed_subresource(name))
-            .cloned()
-            .collect();
-        canonical_pairs.sort();
-        let canonical_query = canonical_pairs
-            .iter()
-            .map(|(name, value)| {
-                if value.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{name}={value}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("&");
         let mut url_pairs: Vec<(String, String)> = query
             .iter()
             .map(|(name, value)| (uri_encode(name, true), uri_encode(value, true)))
@@ -1515,40 +1448,81 @@ impl OssClient {
             format!("{scheme}://{host}{path}?{url_query}")
         };
         let url = reqwest::Url::parse(&url).map_err(|error| error.to_string())?;
-        Ok((url.to_string(), host, canonical_query))
-    }
-
-    fn canonical_resource(&self, key: &str, canonical_query: &str) -> String {
-        let resource = if key.is_empty() {
-            format!("/{}/", self.bucket.name)
-        } else {
-            format!("/{}/{}", self.bucket.name, key.trim_start_matches('/'))
-        };
-        if canonical_query.is_empty() {
-            resource
-        } else {
-            format!("{resource}?{canonical_query}")
+        if url.path() != path {
+            return Err("请求路径被 URL 规范化，无法安全访问该 OSS 对象。".into());
         }
+        Ok((url, host))
     }
+}
 
-    fn canonical_headers(&self, headers: &HeaderMap) -> String {
-        let mut values: Vec<(String, String)> = headers
-            .iter()
-            .filter_map(|(name, value)| {
-                let name = name.as_str().to_ascii_lowercase();
-                if name.starts_with("x-oss-") {
-                    Some((name, value.to_str().unwrap_or_default().trim().to_string()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        values.sort_by(|left, right| left.0.cmp(&right.0));
-        values
-            .into_iter()
-            .map(|(name, value)| format!("{name}:{value}\n"))
-            .collect()
+fn canonical_request(method: &Method, uri: &str, query: &str, headers: &HeaderMap) -> String {
+    let mut signed_headers: Vec<_> = headers
+        .iter()
+        .filter(|(name, _)| {
+            name.as_str().starts_with("x-oss-")
+                || matches!(name.as_str(), "content-type" | "content-md5")
+        })
+        .collect();
+    signed_headers.sort_by_key(|(name, _)| name.as_str());
+    let canonical_headers: String = signed_headers
+        .into_iter()
+        .map(|(name, value)| format!("{name}:{}\n", value.to_str().unwrap_or_default().trim()))
+        .collect();
+    // OSS expects two empty lines before the payload when AdditionalHeaders is omitted.
+    format!("{method}\n{uri}\n{query}\n{canonical_headers}\n\n{UNSIGNED_PAYLOAD}")
+}
+
+fn authorization_v4(
+    credential: &StoredCredential,
+    region: &str,
+    timestamp: &str,
+    canonical_request: &str,
+) -> String {
+    let date = &timestamp[..8];
+    let scope = format!("{date}/{region}/oss/aliyun_v4_request");
+    let request_hash = Sha256::digest(canonical_request.as_bytes());
+    let string_to_sign = format!("{SIGNATURE_VERSION}\n{timestamp}\n{scope}\n{request_hash:x}");
+    let secret = format!("aliyun_v4{}", credential.access_key_secret);
+    let date_key = hmac_sha256(secret.as_bytes(), date);
+    let region_key = hmac_sha256(&date_key, region);
+    let service_key = hmac_sha256(&region_key, "oss");
+    let signing_key = hmac_sha256(&service_key, "aliyun_v4_request");
+    let signature = hmac_sha256(&signing_key, &string_to_sign);
+    let signature: String = signature.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{SIGNATURE_VERSION} Credential={}/{scope},Signature={signature}",
+        credential.access_key_id
+    )
+}
+
+fn hmac_sha256(key: &[u8], value: &str) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(value.as_bytes());
+    mac.finalize().into_bytes().into()
+}
+
+fn signing_region<'a>(endpoint: &'a str, configured_region: &'a str) -> Option<&'a str> {
+    let region = endpoint_region(endpoint).unwrap_or(configured_region.trim());
+    (!region.is_empty()).then_some(region)
+}
+
+fn endpoint_region(endpoint: &str) -> Option<&str> {
+    let label = endpoint
+        .strip_suffix(".oss.aliyuncs.com")
+        .or_else(|| endpoint.strip_suffix(".aliyuncs.com")?.strip_prefix("oss-"))?;
+    let region = label.strip_suffix("-internal").unwrap_or(label);
+    let (area, locality) = region.split_once('-')?;
+    if area.len() != 2
+        || !area.bytes().all(|byte| byte.is_ascii_lowercase())
+        || locality.is_empty()
+        || area == "xa"
+        || !region
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return None;
     }
+    Some(region)
 }
 
 fn normalize_endpoint(value: &str) -> String {
@@ -1558,10 +1532,6 @@ fn normalize_endpoint(value: &str) -> String {
         .trim_start_matches("http://")
         .trim_end_matches('/')
         .to_string()
-}
-
-fn is_signed_subresource(name: &str) -> bool {
-    SIGNED_SUBRESOURCES.contains(&name)
 }
 
 fn uri_encode(value: &str, encode_slash: bool) -> String {
@@ -1822,19 +1792,11 @@ fn cancelled_failure() -> OssFailure {
 fn redirect_region(endpoint: &str, current_endpoint: &str) -> Option<(String, String)> {
     let endpoint = normalize_endpoint(endpoint);
     let current = normalize_endpoint(current_endpoint);
-    if endpoint.eq_ignore_ascii_case(&current)
-        || !endpoint.starts_with("oss-")
-        || !endpoint.ends_with(".aliyuncs.com")
-    {
+    if endpoint.eq_ignore_ascii_case(&current) {
         return None;
     }
-    let region = endpoint
-        .strip_prefix("oss-")?
-        .strip_suffix(".aliyuncs.com")?;
-    if region.is_empty() {
-        return None;
-    }
-    Some((endpoint.clone(), region.to_string()))
+    let region = endpoint_region(&endpoint.to_ascii_lowercase())?.to_owned();
+    Some((endpoint, region))
 }
 
 pub fn text_content_type(key: &str) -> &'static str {
@@ -2044,6 +2006,7 @@ mod tests {
             bucket: BucketProfile {
                 name: "demo".into(),
                 endpoint,
+                region_code: "cn-hangzhou".into(),
                 endpoint_mode: "Cname".into(),
                 use_https: false,
                 ..Default::default()
@@ -2180,7 +2143,7 @@ mod tests {
     }
 
     #[test]
-    fn signs_only_subresources_but_sends_all_query_values() {
+    fn signs_list_objects_with_all_encoded_query_parameters() {
         let client = OssClient::new(
             BucketProfile {
                 id: "bucket-test".into(),
@@ -2201,28 +2164,70 @@ mod tests {
             ("delimiter".into(), "/".into()),
             ("list-type".into(), "2".into()),
             ("max-keys".into(), "999".into()),
+            ("continuation-token".into(), "next/page".into()),
         ];
-        let (url, host, canonical) = client
+        let (url, host) = client
             .build_url("oss-cn-hangzhou.aliyuncs.com", "", &query)
             .expect("url");
         assert_eq!(host, "demo.oss-cn-hangzhou.aliyuncs.com");
-        assert_eq!(canonical, "");
-        assert!(url.contains("prefix=photos%2F%E7%9B%AE%E5%BD%95%2F"));
-        assert!(url.contains("list-type=2"));
         assert_eq!(
-            client.canonical_resource("photos/a b.jpg", &canonical),
-            "/demo/photos/a b.jpg"
+            url.query(),
+            Some(concat!(
+                "continuation-token=next%2Fpage&delimiter=%2F&list-type=2&max-keys=999",
+                "&prefix=photos%2F%E7%9B%AE%E5%BD%95%2F"
+            ))
         );
 
-        let query = vec![("continuation-token".into(), "next_page".into())];
-        let (_, _, canonical) = client
-            .build_url("oss-cn-hangzhou.aliyuncs.com", "", &query)
-            .expect("url");
-        assert_eq!(canonical, "continuation-token=next_page");
-        assert_eq!(
-            client.canonical_resource("", &canonical),
-            "/demo/?continuation-token=next_page"
+        let timestamp = "20250411T064124Z";
+        let mut headers = HeaderMap::new();
+        headers.insert("x-oss-date", HeaderValue::from_static(timestamp));
+        headers.insert(
+            "x-oss-content-sha256",
+            HeaderValue::from_static(UNSIGNED_PAYLOAD),
         );
+        headers.insert("x-oss-request-payer", HeaderValue::from_static("requester"));
+        let uri = format!("/demo{}", url.path());
+        let request = canonical_request(&Method::GET, &uri, url.query().unwrap(), &headers);
+        assert_eq!(
+            authorization_v4(&client.credential, "cn-hangzhou", timestamp, &request),
+            concat!(
+                "OSS4-HMAC-SHA256 Credential=test-id/20250411/cn-hangzhou/oss/aliyun_v4_request,",
+                "Signature=7e1b593017e0afce3a0f63a780c5f1be32e81739e4563de885c9c6f7a026355b"
+            )
+        );
+
+        let (object_url, _) = client
+            .build_url("oss-cn-hangzhou.aliyuncs.com", "photos/目录/a b.jpg", &[])
+            .expect("object url");
+        assert_eq!(object_url.path(), "/photos/%E7%9B%AE%E5%BD%95/a%20b.jpg");
+        assert!(client
+            .build_url("oss-cn-hangzhou.aliyuncs.com", "photos/../a.jpg", &[])
+            .is_err());
+    }
+
+    #[test]
+    fn resolves_signing_region_for_regional_endpoints_and_custom_domains() {
+        assert_eq!(
+            signing_region("oss-cn-shenzhen.aliyuncs.com", ""),
+            Some("cn-shenzhen")
+        );
+        assert_eq!(
+            signing_region("oss-ap-southeast-1-internal.aliyuncs.com", "cn-shenzhen"),
+            Some("ap-southeast-1")
+        );
+        assert_eq!(
+            signing_region("cn-shenzhen.oss.aliyuncs.com", ""),
+            Some("cn-shenzhen")
+        );
+        assert_eq!(
+            signing_region("oss.example.com", " cn-shenzhen "),
+            Some("cn-shenzhen")
+        );
+        assert_eq!(
+            signing_region("oss-accelerate.aliyuncs.com", "cn-shenzhen"),
+            Some("cn-shenzhen")
+        );
+        assert_eq!(signing_region("oss.example.com", ""), None);
     }
 
     #[tokio::test]
@@ -2293,7 +2298,8 @@ mod tests {
                 reader.read_line(&mut request_line).unwrap();
                 let mut content_length = 0usize;
                 let mut content_md5 = String::new();
-                let mut date = String::new();
+                let mut timestamp = String::new();
+                let mut payload_hash = String::new();
                 let mut authorization = String::new();
                 loop {
                     let mut line = String::new();
@@ -2308,8 +2314,10 @@ mod tests {
                         let original_value = line.split_once(':').unwrap().1;
                         content_md5 = original_value.trim().to_string();
                         let _ = value;
-                    } else if lower.starts_with("date:") {
-                        date = line.split_once(':').unwrap().1.trim().to_string();
+                    } else if lower.starts_with("x-oss-date:") {
+                        timestamp = line.split_once(':').unwrap().1.trim().to_string();
+                    } else if lower.starts_with("x-oss-content-sha256:") {
+                        payload_hash = line.split_once(':').unwrap().1.trim().to_string();
                     } else if lower.starts_with("authorization:") {
                         authorization = line.split_once(':').unwrap().1.trim().to_string();
                     }
@@ -2347,12 +2355,17 @@ mod tests {
                 } else if request_line.starts_with("POST /?delete ") {
                     let expected_md5 = BASE64.encode(md5_digest(&body));
                     assert_eq!(content_md5, expected_md5);
-                    let string_to_sign =
-                        format!("POST\n{expected_md5}\napplication/xml\n{date}\n/demo/?delete");
-                    let mut mac = Hmac::<Sha1>::new_from_slice(b"test-secret").unwrap();
-                    mac.update(string_to_sign.as_bytes());
+                    assert_eq!(payload_hash, "UNSIGNED-PAYLOAD");
+                    let request = format!(
+                        "POST\n/demo/\ndelete\ncontent-md5:{expected_md5}\ncontent-type:application/xml\n\
+                         x-oss-content-sha256:UNSIGNED-PAYLOAD\nx-oss-date:{timestamp}\n\n\nUNSIGNED-PAYLOAD"
+                    );
+                    let credential = StoredCredential {
+                        access_key_id: "test-id".into(),
+                        access_key_secret: "test-secret".into(),
+                    };
                     let expected_auth =
-                        format!("OSS test-id:{}", BASE64.encode(mac.finalize().into_bytes()));
+                        authorization_v4(&credential, "cn-hangzhou", &timestamp, &request);
                     assert_eq!(authorization, expected_auth);
                     server_batches
                         .lock()
@@ -2376,6 +2389,7 @@ mod tests {
             bucket: BucketProfile {
                 name: "demo".into(),
                 endpoint,
+                region_code: "cn-hangzhou".into(),
                 endpoint_mode: "Cname".into(),
                 use_https: false,
                 ..Default::default()
